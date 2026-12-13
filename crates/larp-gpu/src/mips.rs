@@ -1097,7 +1097,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
+    let joined: smallvec::SmallVec<[(usize, usize); 4]> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
@@ -1687,9 +1687,9 @@ fn detile(
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
+        let these: smallvec::SmallVec<[_; 8]> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
+        let detile_parts: smallvec::SmallVec<[crate::texture::Part; 8]> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
@@ -2038,12 +2038,13 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        // Only sum the pending releases when the pressure path needs them.
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -2113,7 +2114,7 @@ fn kept_cap() -> Option<u64> {
         std::env::var("LARP_KEPT_MIPS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .and_then(|mb| mb.checked_shl(20))
+            .and_then(|mb| mb.checked_mul(1 << 20))
     })
 }
 
@@ -2260,9 +2261,24 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
+/// Keep the original sparsity rank, but index by heap for the slot scan.
+/// The compact pass selects at most COMPACT_HEAPS, so the usual index is inline.
+fn sparse_ranks(sparse: &[u64]) -> smallvec::SmallVec<[(u64, usize); COMPACT_HEAPS]> {
+    let mut ranks: smallvec::SmallVec<[(u64, usize); COMPACT_HEAPS]> =
+        sparse.iter().copied().enumerate().map(|(rank, heap)| (heap, rank)).collect();
+    ranks.sort_unstable();
+    ranks.dedup_by_key(|p| p.0);
+    ranks
+}
+
+fn sparse_rank(ranks: &[(u64, usize)], heap: u64) -> Option<usize> {
+    ranks.binary_search_by_key(&heap, |p| p.0).ok().map(|i| ranks[i].1)
+}
+
 fn compact(m: &mut Mips, sparse: &[u64]) {
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let ranks = sparse_ranks(sparse);
+    let rank = |heap: u64| sparse_rank(&ranks, heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
@@ -3255,22 +3271,13 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         ranges.push((at, at + len));
     }
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
+    let mut pages = crate::range_merge::joined(ranges);
+    let noted: usize = pages.iter().map(|&(a, b)| b - a).sum();
+    for (a, b) in &mut pages {
+        *a = a.next_multiple_of(SMALL);
+        *b = *b / SMALL * SMALL;
     }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
+    pages.retain(|&(a, b)| a < b);
     let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
     add(SHARED_BYTES, (noted - given) as u64);
     pages
@@ -3626,7 +3633,28 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{compaction_pressure, kept_limit, sparse_rank, sparse_ranks};
+
+    #[test]
+    fn sparse_index_preserves_the_first_rank_and_missing_heaps() {
+        for sparse in [vec![], vec![9], vec![70, 2, 9, 2, 4], (1..=64).rev().collect()] {
+            let index = sparse_ranks(&sparse);
+            for heap in 0..=80 {
+                assert_eq!(sparse_rank(&index, heap), sparse.iter().position(|&h| h == heap));
+            }
+        }
+    }
+
+    #[test]
+    fn landed_coverage_handles_inline_and_spilled_scratch() {
+        use std::collections::BTreeMap;
+        let mut ranges = BTreeMap::new();
+        for i in 0..10 {
+            assert_eq!(super::cover(&mut ranges, i * 4, i * 4 + 2), (2, false));
+        }
+        assert_eq!(super::cover(&mut ranges, 0, 38), (18, true));
+        assert_eq!(ranges.into_iter().collect::<Vec<_>>(), vec![(0, 38)]);
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {

@@ -120,10 +120,24 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// of it, at least [`MARGIN_LEAST`], plus opt-in experimental headroom.
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        static EXTRA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let extra = *EXTRA.get_or_init(|| {
+            std::env::var("VODKA_OPT_HEADROOM_MIB")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n <= 512)
+                .unwrap_or(0) << 20
+        });
+        self.target_with_extra(extra)
+    }
+
+    /// Experimental extra headroom, limited to 5% of the current budget.
+    fn target_with_extra(&self, extra: u64) -> u64 {
+        let margin = (self.budget / 32).max(MARGIN_LEAST);
+        self.budget.saturating_sub(margin.saturating_add(extra.min(self.budget / 20)))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -501,8 +515,16 @@ pub fn texture_drop_status() -> String {
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
+    // Growth can only add to the sampled usage. If the request already
+    // exceeds the target, skip the allocator/DXGI query entirely.
+    let Some(room) = growth_room(f.target(), f.used, bytes) else { return false };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    grown <= room
+}
+
+/// Remaining room for heap growth since the sample, after this request.
+fn growth_room(target: u64, used: u64, bytes: u64) -> Option<u64> {
+    target.checked_sub(used)?.checked_sub(bytes)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -712,6 +734,26 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn growth_room_rejects_impossible_requests_without_overflow() {
+        assert_eq!(growth_room(100, 80, 10), Some(10));
+        assert_eq!(growth_room(100, 80, 20), Some(0));
+        assert_eq!(growth_room(100, 80, 21), None);
+        assert_eq!(growth_room(100, 101, 0), None);
+        assert_eq!(growth_room(u64::MAX, u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn extra_headroom_is_bounded_and_zero_matches_stock() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        let stock = f.budget - f.budget / 32;
+        assert_eq!(f.target_with_extra(0), stock);
+        assert_eq!(f.target_with_extra(256 << 20), stock - (256 << 20));
+        assert_eq!(f.target_with_extra(u64::MAX), stock - f.budget / 20);
+        let tiny = Figures { budget: 1, ..f };
+        assert_eq!(tiny.target_with_extra(u64::MAX), 0);
     }
 
     // LarpCity PR #5691: the streaming pressure.

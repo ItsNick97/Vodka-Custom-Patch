@@ -1,0 +1,42 @@
+name: Custom Windows build
+on:
+  workflow_dispatch:
+  push:
+    branches: [optimized]
+permissions:
+  contents: read
+concurrency:
+  group: custom-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Runtime tests
+        run: .\scripts\check.ps1 -Scope Runtime
+      - name: Build portable custom release
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Archive corresponding source
+        run: |
+          git archive --format=zip --output=dist/custom-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-custom-windows-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+            dist/custom-source.zip

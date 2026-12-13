@@ -1493,6 +1493,10 @@ public:
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
 
+    // VODKA: local allocator counters only, without refreshing the DXGI budget.
+    // Like GetBudget's Stats, the counters are not a transactional snapshot.
+    void GetLocalMemoryStatistics(Statistics* pStats);
+
     /** \brief Retrieves statistics from current state of the allocator.
 
     This function is called "calculate" not "get" because it has to traverse all
