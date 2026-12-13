@@ -1087,8 +1087,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     for &l in lists {
         if !is_front(l) {
             out.push(l);
@@ -1172,18 +1172,24 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
+    // Reuse the submission's pointer vector; the write index never exceeds
+    // the read index. A missing translated list is skipped, as before.
+    let mut written = 0;
     for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
+        let back = match slot {
+            None => out[i],
             Some(recording) => {
                 let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
+                if back.is_null() {
+                    continue;
                 }
+                back
             }
-        }
+        };
+        out[written] = back;
+        written += 1;
     }
+    out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -1204,7 +1210,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             );
         }
     }
-    final_out
+    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1600,10 +1606,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    // The common small barrier call needs no heap allocation. Larger calls
+    // spill normally; the encoded stream and resource retention are unchanged.
+    let mut args = smallvec::SmallVec::<[u64; 10]>::with_capacity(gs.len() + 2);
+    args.extend_from_slice(&[u64::from(count), 1]);
+    let mut blobs = smallvec::SmallVec::<[&[u8]; 8]>::with_capacity(gs.len());
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1623,8 +1632,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -1868,7 +1875,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups = smallvec::SmallVec::<[Group; 8]>::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];

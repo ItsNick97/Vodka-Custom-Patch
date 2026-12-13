@@ -2,7 +2,7 @@ name: Custom Windows build
 on:
   workflow_dispatch:
   push:
-    branches: [optimized]
+    branches: [optimized, opt12-17]
 permissions:
   contents: read
 concurrency:
