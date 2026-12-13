@@ -936,16 +936,14 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         if kept.contains(&FULL) {
             // `FULL` covers every non-split entry; split halves keep
             // their pairing beside it.
-            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
-            kept.clear();
-            kept.push(FULL);
-            kept.extend(splits);
+            kept.retain(|&g| has_split(g));
+            kept.insert(0, FULL);
             return;
         }
         // 1. Merge entries with identical sync masks when neither uses
         //    `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+        let mut merged = smallvec::SmallVec::<[Global; 16]>::with_capacity(kept.len());
         for &g in kept.iter() {
             if has_split(g) {
                 merged.push(g);

@@ -2173,6 +2173,14 @@ fn fit_to_free_ram(counts: (usize, usize), avail_phys: Option<u64>) -> (usize, u
     (steady.min(cap), while_held.min(cap))
 }
 
+/// Optional ceiling on the automatic worker policy, never increases its RAM/CPU limits.
+fn auto_worker_ceiling(counts: (usize, usize), value: Option<&str>) -> (usize, usize) {
+    let Some(cap) = value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0) else {
+        return counts;
+    };
+    (counts.0.min(cap), counts.1.min(cap))
+}
+
 /// How many workers make pipelines: returns `(steady, while_held)`.
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
@@ -2193,7 +2201,10 @@ fn worker_count() -> (usize, usize) {
     };
     let limits = worker_limits(logical, ram_gib, asked, larp_shader::emit::host_is_amd());
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
-    let (steady, while_held) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
+    let (steady, while_held) = if asked.is_some() { limits } else {
+        auto_worker_ceiling(fit_to_free_ram(limits, avail_phys),
+            std::env::var("LARP_PIPELINE_AUTO_MAX").ok().as_deref())
+    };
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
@@ -2919,6 +2930,15 @@ mod tests {
             assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        }
+    }
+
+    #[test]
+    fn automatic_worker_ceiling_never_raises_memory_limits() {
+        for (value, expected) in [(None, (4, 8)), (Some("2"), (2, 2)),
+            (Some("6"), (4, 6)), (Some("32"), (4, 8)), (Some("0"), (4, 8)),
+            (Some("bad"), (4, 8)), (Some(" 1 "), (1, 1))] {
+            assert_eq!(auto_worker_ceiling((4, 8), value), expected);
         }
     }
 

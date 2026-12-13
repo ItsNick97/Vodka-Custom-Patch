@@ -21,7 +21,8 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! Each identity has its own `warm-manifest-v1-<identity>.bin` beside the blobs.
+//! A compatible legacy `warm-manifest-v1.bin` is read as a fallback. The format: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -79,6 +80,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_PIPELINE_WORKERS",
+    "LARP_PIPELINE_AUTO_MAX",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
@@ -254,20 +257,25 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
+    let path = manifest_path(dir, &identity);
+    let (entries, found, migrate) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            Some(entries) => (entries, "this build's", false),
+            None => (Entries::new(), "invalid identity or header", false),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match std::fs::read(dir.join(FILE)).ok().and_then(|bytes| decode(&bytes, &identity)) {
+                Some(entries) => (entries, "compatible legacy manifest", true),
+                None => (Entries::new(), "none for this identity", false),
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (Entries::new(), "unreadable", false)
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: migrate }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -414,13 +422,23 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
     bytes
 }
 
+/// Keep different executable/settings identities from overwriting one another.
+fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(IDENTITY * 2);
+    for byte in identity {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    dir.join(format!("warm-manifest-v1-{hex}.bin"))
+}
+
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -742,6 +760,7 @@ mod tests {
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_PIPELINE_WORKERS", "LARP_PIPELINE_AUTO_MAX",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -805,6 +824,18 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_paths_keep_builds_separate() {
+        let dir = Path::new("cache");
+        let a = manifest_path(dir, &[0; IDENTITY]);
+        let b = manifest_path(dir, &[1; IDENTITY]);
+        assert_ne!(a, b);
+        assert_ne!(a, dir.join(FILE));
+        assert_eq!(a, manifest_path(dir, &[0; IDENTITY]));
+        assert_eq!(a.parent(), Some(dir));
+        assert!(decode(&encode(&[0; IDENTITY], vec![(name(1), name(2))]), &[1; IDENTITY]).is_none());
     }
 
     #[test]

@@ -1600,7 +1600,7 @@ fn detile(
         return d;
     }
     let slices = if three_d { 1 } else { layout.slices };
-    let mut pieces = Vec::new();
+    let mut pieces = smallvec::SmallVec::<[(u32, u32); 8]>::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
             if whole {
@@ -1620,7 +1620,7 @@ fn detile(
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
-    let mut parts = Vec::with_capacity(pieces.len());
+    let mut parts = smallvec::SmallVec::<[_; 8]>::with_capacity(pieces.len());
     let mut total = 0u64;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
@@ -1644,7 +1644,7 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
+    let mut cpu_parts = smallvec::SmallVec::<[_; 8]>::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }

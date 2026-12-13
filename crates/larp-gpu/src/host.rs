@@ -461,6 +461,10 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        if let [(_, from, copy, to)] = buffer {
+            spans.push(CopySpan { copy: *copy, from: *from, to: *to });
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -498,6 +502,14 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 #[cfg(test)]
 mod copy_span_tests {
     use super::copy_spans;
+
+    #[test]
+    fn singleton_destination_groups_keep_original_indices() {
+        let uploads = [(3, 10, 5), (1, 0, 0), (2, 4, 6), (0, 1, 2)];
+        let spans: Vec<_> = copy_spans(uploads.into_iter()).into_iter()
+            .map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(spans, [(3, 1, 3), (2, 4, 10), (0, 10, 15)]);
+    }
 
     #[test]
     fn batches_match_uploads_applied_in_order() {

@@ -64,3 +64,18 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
         assert!(!actual.is_empty() && actual == expected, "{file:?}");
     }
 }
+
+#[test]
+fn profile_directory_accepts_both_cargo_layouts() {
+    for (out, profile) in [
+        ("target/release/build/larp-abc/out", "target/release"),
+        ("target/release/build/larp/abc/out", "target/release"),
+        ("target/x86_64-pc-windows-msvc/release/build/larp-abc/out", "target/x86_64-pc-windows-msvc/release"),
+        ("elsewhere/build/target/debug/build/larp/abc/out", "elsewhere/build/target/debug"),
+    ] {
+        assert_eq!(shader_output::profile_dir(Path::new(out)), Some(Path::new(profile)));
+    }
+    for out in ["target/release/build/other-abc/out", "target/release/other/larp/abc/out", "target/release/build/larp-abc/not-out", "out", "build/larp-abc/out", "target/release/build/larp-/out"] {
+        assert_eq!(shader_output::profile_dir(Path::new(out)), None, "{out}");
+    }
+}
