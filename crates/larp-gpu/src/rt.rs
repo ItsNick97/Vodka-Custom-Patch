@@ -4750,10 +4750,18 @@ const DECODE: &str = r"
 cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
-uint u16at(uint o) {
-    uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
-    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+// Reuse a dword when two or three corners share it. The existing bounds
+// check in corners covers exactly the same aligned words as before.
+uint3 corner_indices(uint a, uint b, uint c) {
+    uint wa = a & ~3u;
+    uint wb = b & ~3u;
+    uint wc = c & ~3u;
+    uint x = ib.Load(wa);
+    uint y = (wb == wa) ? x : ib.Load(wb);
+    uint z = (wc == wa) ? x : ((wc == wb) ? y : ib.Load(wc));
+    return uint3((x >> ((a & 2u) * 8u)) & 0xFFFFu,
+                 (y >> ((b & 2u) * 8u)) & 0xFFFFu,
+                 (z >> ((c & 2u) * 8u)) & 0xFFFFu);
 }
 uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
@@ -4770,7 +4778,8 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     uint max_off = 2u * (base + max_c);
     uint stream_bytes = ib_bytes - at;
     if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
-    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint start = bias + at + 2u * base;
+    uint3 v = corner_indices(start + 2u * c0, start + 2u * c1, start + 2u * c2);
     if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
         return uint3(0u, 0u, 0u);
     }
@@ -4927,8 +4936,41 @@ ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+// Packed formats share aligned dwords. Preserve the original halfword
+// addressing (including odd byte offsets) and never read beyond the words
+// the scalar path would have read.
+uint2 unpack16x2(ByteAddressBuffer buf, uint a) {
+    uint base = a & ~3u;
+    uint w = buf.Load(base);
+    if ((a & 2u) == 0u) return uint2(w & 0xFFFFu, w >> 16u);
+    return uint2(w >> 16u, buf.Load(base + 4u) & 0xFFFFu);
+}
+uint3 unpack16x3(ByteAddressBuffer buf, uint a) {
+    uint base = a & ~3u;
+    uint2 w = buf.Load2(base);
+    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 unpack8x2(uint a) {
+    uint base = a & ~3u;
+    uint shift = (a & 3u) * 8u;
+    uint w = vb.Load(base) >> shift;
+    if (shift == 24u) return uint2(w & 0xFFu, vb.Load(base + 4u) & 0xFFu);
+    uint second = w >> 8u;
+    return uint2(w & 0xFFu, second & 0xFFu);
+}
+uint3 unpack8x3(uint a) {
+    uint base = a & ~3u;
+    uint shift = (a & 3u) * 8u;
+    uint w = vb.Load(base) >> shift;
+    // Only the original crossing cases need the following dword.
+    if (shift == 24u) {
+        uint next = vb.Load(base + 4u);
+        return uint3(w & 0xFFu, next & 0xFFu, (next >> 8u) & 0xFFu);
+    }
+    if (shift == 16u) return uint3(w & 0xFFu, (w >> 8u) & 0xFFu, vb.Load(base + 4u) & 0xFFu);
+    return uint3(w & 0xFFu, (w >> 8u) & 0xFFu, (w >> 16u) & 0xFFu);
+}
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
@@ -4936,29 +4978,27 @@ float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 10u) return f16tof32(unpack16x3(vb, a));
+    if (format == 34u) return float3(f16tof32(unpack16x2(vb, a)), 0.0);
+    if (format == 13u) { uint3 h = unpack16x3(vb, a); return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z)); }
+    if (format == 37u) { uint2 h = unpack16x2(vb, a); return float3(snorm16(h.x), snorm16(h.y), 0.0); }
+    if (format == 11u) { uint3 h = unpack16x3(vb, a); return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z)); }
+    if (format == 35u) { uint2 h = unpack16x2(vb, a); return float3(unorm16(h.x), unorm16(h.y), 0.0); }
     if (format == 24u) {
         uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+        return float3(float(w & 0x3FFu), float((w >> 10u) & 0x3FFu), float((w >> 20u) & 0x3FFu)) / 1023.0;
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    if (format == 28u) { uint3 b = unpack8x3(a); return float3(unorm8(b.x), unorm8(b.y), unorm8(b.z)); }
+    if (format == 31u) { uint3 b = unpack8x3(a); return float3(snorm8(b.x), snorm8(b.y), snorm8(b.z)); }
+    if (format == 49u) { uint2 b = unpack8x2(a); return float3(unorm8(b.x), unorm8(b.y), 0.0); }
+    if (format == 51u) { uint2 b = unpack8x2(a); return float3(snorm8(b.x), snorm8(b.y), 0.0); }
     return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
-    }
-    return ib.Load(ibias + 4u * k);
+uint3 triangle_indices(uint t) {
+    uint k = 3u * t;
+    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
+    if (index_size == 2u) return unpack16x3(ib, ibias + 2u * k);
+    return ib.Load3(ibias + 4u * k);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -4981,9 +5021,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 indices = triangle_indices(t);
+        float3 p0 = placed(vertex(indices.x), r0, r1, r2);
+        float3 p1 = placed(vertex(indices.y), r0, r1, r2);
+        float3 p2 = placed(vertex(indices.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));

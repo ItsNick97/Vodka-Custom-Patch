@@ -3748,8 +3748,17 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint src_off = e.x;
     uint dst_off = e.y;
     uint len_dw  = e.z;
-    for (uint i = gtid; i < len_dw; i += 64) {
-        uint off = i << 2;
+    // Full four-dword chunks and the remaining scalar dwords cover the
+    // exact original span. ByteAddressBuffer Load4/Store4 require only
+    // dword-aligned offsets, which the host already checks.
+    uint quads = len_dw / 4u;
+    for (uint i = gtid; i < quads; i += 64u) {
+        uint off = i * 16u;
+        dst.Store4(dst_off + off, src.Load4(src_off + off));
+    }
+    uint tail = quads * 4u + gtid;
+    if (tail < len_dw) {
+        uint off = tail * 4u;
         dst.Store(dst_off + off, src.Load(src_off + off));
     }
 }
@@ -3945,8 +3954,9 @@ impl HeapScatter {
 /// thread always changes that thread's hash; the last mixing keeps changes
 /// in several threads from cancelling out in the sum.
 /// Written with structured buffers of dwords, the root signature
-/// [`card_compare_root_signature`]'s, a group's hashes summed by its first
-/// thread from shared memory, no atomics there: the author's
+/// [`card_compare_root_signature`]'s, a group's hashes summed in eight
+/// independent shared-memory chunks, then combined by its first thread.
+/// No atomics there: the author's
 /// `ByteAddressBuffer`/`Load4` form and embedded root signature are not
 /// taken by Wine's own compiler (vkd3d-shader, `D3DCOMPILER_DLL=`); under Wine
 /// Microsoft's is loaded. Whether Wine's takes the shared memory and
@@ -3970,6 +3980,8 @@ RWStructuredBuffer<uint> differs : register(u1);
 groupshared uint4 part[64];
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    // Uniform across the group: no lane reaches a barrier on this path.
+    if (group.x >= pieces) return;
     uint piece = first + group.x;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
@@ -3992,11 +4004,24 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
+    // Unsigned addition wraps modulo 2^32, so regrouping is bit-exact.
+    // Each active lane reads its own eight entries and writes only its
+    // own chunk's first entry. No other lane reads that chunk in this phase.
+    if (t < 8u) {
+        uint start = t * 8u;
+        uint4 subtotal = uint4(0u, 0u, 0u, 0u);
+        [unroll]
+        for (uint i = 0u; i < 8u; i++) {
+            subtotal += part[start + i];
+        }
+        part[start] = subtotal;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t != 0u) return;
     uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
+    [unroll]
+    for (uint i = 0u; i < 8u; i++) {
+        all += part[i * 8u];
     }
     uint hw = piece * 4u;
     if (compare != 0u) {
@@ -4144,7 +4169,6 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         }
         GroupMemoryBarrierWithGroupSync();
         uint k = ticket;
-        GroupMemoryBarrierWithGroupSync();
         if (k != NONE && (k - landed) < slots) {
             uint piece = first + i;
             uint lo = piece * 65536u;
@@ -4163,6 +4187,10 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
                 fetched[d + 3u] = now[w + 3u];
             }
         }
+        // No further lane reads ticket in this iteration. Only the next
+        // iteration could overwrite it; rendezvous before that write.
+        // The loop bounds and this condition are uniform across the group.
+        if (groups < pieces - i) GroupMemoryBarrierWithGroupSync();
     }
 }
 "#;
