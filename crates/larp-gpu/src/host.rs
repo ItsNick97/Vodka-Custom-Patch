@@ -590,7 +590,12 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Moves [`COARSE_MS`] to the clock (never back, whichever thread moves it
 /// last).
 pub(crate) fn tick() {
-    COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    let now = now_ms();
+    // Submissions commonly arrive within the same millisecond. Avoid a
+    // contended atomic read-modify-write when the shared clock is current.
+    if now > COARSE_MS.load(Ordering::Relaxed) {
+        COARSE_MS.fetch_max(now, Ordering::Relaxed);
+    }
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the

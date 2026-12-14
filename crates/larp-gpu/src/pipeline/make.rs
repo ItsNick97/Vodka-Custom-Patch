@@ -2216,14 +2216,15 @@ fn worker_count() -> (usize, usize) {
         auto_worker_ceiling(fit_to_free_ram(limits, avail_phys),
             std::env::var("LARP_PIPELINE_AUTO_MAX").ok().as_deref())
     };
-    let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
-        .ok().and_then(|n| n.trim().parse::<usize>().ok())
-        .map_or(steady, |n| n.clamp(1, while_held.max(1)));
+    // The in-world cap is enforced by Work::for_worker, not by the size
+    // of the steady pool. Keep the memory-fitted pool available for loading
+    // phases and requested jobs even when background concurrency is low.
     tracing::info!(
-        workers, while_held, logical, ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        workers = steady, while_held, in_world_cap = in_world_worker_cap(), logical,
+        ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
-    (workers, while_held)
+    (steady, while_held)
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
