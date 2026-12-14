@@ -60,12 +60,41 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// Optional per-process diagnostics file, independent of the launcher's console.
+/// No I/O is performed for this feature unless the directory is requested.
+fn profile_file() -> Option<std::fs::File> {
+    let dir = std::env::var_os("VODKA_PROFILE_DIR").filter(|v| !v.is_empty())?;
+    let dir = std::path::PathBuf::from(dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = dir.join(format!("vodka-{}-{stamp}.log", std::process::id()));
+    let result = std::fs::create_dir_all(&dir).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+    });
+    match result {
+        Ok(file) => {
+            eprintln!("VODKA profile log: {}", path.display());
+            Some(file)
+        }
+        Err(err) => {
+            eprintln!("VODKA profile log unavailable ({}): {err}", path.display());
+            None
+        }
+    }
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let file_layer = profile_file().map(|file| {
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+    });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -74,5 +103,6 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file_layer)
         .try_init();
 }
