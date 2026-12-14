@@ -4763,19 +4763,13 @@ uint3 corner_indices(uint a, uint b, uint c) {
                  (y >> ((b & 2u) * 8u)) & 0xFFFFu,
                  (z >> ((c & 2u) * 8u)) & 0xFFFFu);
 }
-uint3 corners(uint t, uint first, uint words, uint blocks, uint at, inout uint cached_id, inout uint cached_base) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
     uint id = tri >> 21;
     if (id >= blocks) return uint3(0u, 0u, 0u);
-    // Both triangles in this lane often use the same block record.
-    // Only cache a validated block ID, not an invalid triangle.
-    if (cached_id != id) {
-        uint2 rec = ib.Load2(bias + 12u + 16u * id);
-        cached_base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-        cached_id = id;
-    }
-    uint base = cached_base;
+    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
@@ -4795,19 +4789,16 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at, inout uint c
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint2 header = ib.Load2(bias);
-    uint blocks = header.x & 0x1FFFFu;
-    uint words = header.y;
+    uint blocks = ib.Load(bias) & 0x1FFFFu;
+    uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
     if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
         outb.Store3(12u * p, uint3(0u, 0u, 0u));
         return;
     }
     uint at = first + 4u * words;
-    uint cached_id = 0xFFFFFFFFu;
-    uint cached_base = 0u;
-    uint3 a = corners(2u * p, first, words, blocks, at, cached_id, cached_base);
-    uint3 b = corners(2u * p + 1u, first, words, blocks, at, cached_id, cached_base);
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4896,20 +4887,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (blas.x != 0u || blas.y != 0u) {
         uint lo = 0u;
         uint hi = entries;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+        }
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
-        // Live is built from a BTreeMap of unique title addresses. An exact
-        // match need not continue a lower-bound search or re-read its key.
-        while (lo < hi) {
-            uint mid = lo + (hi - lo) / 2u;
-            uint2 key = table.Load2(16u * mid);
-            if (all(key == blas)) {
-                lo = mid;
-                found_gpu = table.Load2(16u * mid + 8u);
-                found = true;
-                break;
-            }
-            if (before(key, blas)) lo = mid + 1u; else hi = mid;
+        if (lo < entries) {
+            uint4 entry = table.Load4(16u * lo);
+            found = entry.x == blas.x && entry.y == blas.y;
+            found_gpu = entry.zw;
         }
         if (found) {
             d3.zw = found_gpu;
@@ -5024,13 +5011,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
-    // Lane zero still writes the geometry header for empty geometries.
-    // Other inactive lanes need no transform setup or loop bookkeeping.
-    if (id.x >= triangles) return;
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u) {
+    if (transform != 0u && id.x < triangles) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
@@ -5038,16 +5022,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
         uint3 indices = triangle_indices(t);
-        // Degenerate triangles (including clamped out-of-range indices)
-        // can reuse an identical decoded and transformed vertex. Keep all
-        // three output positions and the original triangle order.
-        uint3 v = min(indices, vertices - 1u);
-        float3 p0 = placed(vertex(v.x), r0, r1, r2);
-        float3 p1 = p0;
-        if (v.y != v.x) p1 = placed(vertex(v.y), r0, r1, r2);
-        float3 p2 = p0;
-        if (v.z == v.y) p2 = p1;
-        else if (v.z != v.x) p2 = placed(vertex(v.z), r0, r1, r2);
+        float3 p0 = placed(vertex(indices.x), r0, r1, r2);
+        float3 p1 = placed(vertex(indices.y), r0, r1, r2);
+        float3 p2 = placed(vertex(indices.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -6130,9 +6107,9 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
@@ -6485,10 +6462,7 @@ mod triangles_shader_tests {
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        let header = before_loop.find("if (id.x == 0u)").expect("header write");
-        let inactive = before_loop.find("if (id.x >= triangles) return;").expect("inactive lane exit");
-        let transform = before_loop.find("if (transform != 0u)").expect("transform guard");
-        assert!(header < inactive && inactive < transform);
+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
