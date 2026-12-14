@@ -189,19 +189,29 @@ pub(crate) fn reached(fence: usize, value: u64) {
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     let Fences { pending, sums } = &mut *fences;
+    // All completed records here belong to the same fence. Aggregate
+    // them once before searching the report's per-fence totals.
+    let mut completed = [0u64; 3];
     pending.retain(|&(f, v, since)| {
         if f != fence || v > value {
             return true;
         }
         let us = since.elapsed().as_micros() as u64;
+        completed[0] += 1;
+        completed[1] += us;
+        completed[2] = completed[2].max(us);
+        false
+    });
+    if completed[0] != 0 {
         let at = sums.iter().position(|s| s.0 == fence).unwrap_or_else(|| {
             sums.push((fence, [0; 3]));
             sums.len() - 1
         });
         let sum = &mut sums[at].1;
-        (sum[0], sum[1], sum[2]) = (sum[0] + 1, sum[1] + us, sum[2].max(us));
-        false
-    });
+        sum[0] += completed[0];
+        sum[1] += completed[1];
+        sum[2] = sum[2].max(completed[2]);
+    }
 }
 
 /// The places in the title that call `Sleep`, at most, and one more that
@@ -223,6 +233,22 @@ static SLEEPS: [Place; PLACES + 1] =
 
 /// The sums of the place `key`, which takes a free one the first time.
 fn place(key: usize) -> &'static [AtomicU64; 4] {
+    // A polling loop normally returns to the same call site. Place keys
+    // are never cleared, so a thread-local last hit stays valid.
+    thread_local! {
+        static LAST_PLACE: Cell<Option<(usize, &'static [AtomicU64; 4])>> = const { Cell::new(None) };
+    }
+    if let Some((previous, sums)) = LAST_PLACE.get()
+        && previous == key
+    {
+        return sums;
+    }
+    let sums = find_place(key);
+    LAST_PLACE.set(Some((key, sums)));
+    sums
+}
+
+fn find_place(key: usize) -> &'static [AtomicU64; 4] {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
             0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),

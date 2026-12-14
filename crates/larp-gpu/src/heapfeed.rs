@@ -549,6 +549,16 @@ fn assemble_block_with<'a, W: SmallEntry>(
 ) {
     let block_len = (span_end - span_start) as usize;
     out.resize(block_len, 0);
+    // A single snapshot covering the window requires neither gap discovery
+    // nor ordering work. This includes a clipped piece of a split block.
+    if let [w] = group
+        && w.at() <= span_start
+        && span_end <= w.at() + u64::from(w.len())
+    {
+        let offset = (span_start - w.at()) as usize;
+        out.copy_from_slice(&bytes_of(w)[offset..offset + block_len]);
+        return;
+    }
     // A pair covering this exact window needs neither a gap scan nor a sort.
     // Clipped pairs still go through the window replay below.
     if let [a, b] = group
@@ -649,14 +659,24 @@ fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
     }
     pending.sort_unstable_by_key(|w| w.scratch_off);
     let mut new_off = 0usize;
-    for w in pending.iter_mut() {
-        let old_off = w.scratch_off as usize;
-        let len = w.len as usize;
-        if old_off != new_off {
-            scratch.copy_within(old_off..old_off + len, new_off);
-        }
+    let mut records = pending.iter_mut().peekable();
+    while let Some(w) = records.next() {
+        let from = w.scratch_off as usize;
+        let dst = new_off;
+        let mut end = from + w.len as usize;
         w.scratch_off = new_off as u32;
-        new_off += len;
+        new_off += w.len as usize;
+        // Snapshots occupy disjoint scratch ranges. Copy each contiguous
+        // run once, but keep every record and its chronological offset.
+        while records.peek().is_some_and(|w| w.scratch_off as usize == end) {
+            let w = records.next().unwrap();
+            end += w.len as usize;
+            w.scratch_off = new_off as u32;
+            new_off += w.len as usize;
+        }
+        if from != dst {
+            scratch.copy_within(from..end, dst);
+        }
     }
     scratch.truncate(new_off);
 }
@@ -3808,6 +3828,35 @@ mod coalesce_tests {
         assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12 });
         assert_eq!(&scratch[0..8], &[0x11; 8]);
         assert_eq!(&scratch[8..20], &[0x22; 12]);
+    }
+
+    #[test]
+    fn single_snapshot_covers_every_clipped_window_without_reading_gaps() {
+        let scratch: Vec<u8> = (0..32).collect();
+        let mut out = Vec::new();
+        for a in 0..32u64 {
+            for b in a + 1..=32 {
+                let mut writes = [SmallWrite { at: 100, scratch_off: 0, len: 32 }];
+                assemble_block(100 + a, 100 + b, &mut writes, &scratch, &mut out, |_, _| panic!("unexpected gap"));
+                assert_eq!(out, scratch[a as usize..b as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_pending_coalesces_runs_but_keeps_each_snapshot() {
+        let mut scratch: Vec<u8> = (0..64).collect();
+        let original = scratch.clone();
+        let mut pending = vec![
+            SmallWrite { at: 90, scratch_off: 35, len: 8 },
+            SmallWrite { at: 20, scratch_off: 5, len: 3 },
+            SmallWrite { at: 40, scratch_off: 8, len: 6 },
+            SmallWrite { at: 10, scratch_off: 32, len: 3 },
+        ];
+        compact_pending_writes(&mut pending, &mut scratch);
+        assert_eq!(scratch, [&original[5..14], &original[32..43]].concat());
+        assert_eq!(pending.iter().map(|w| w.scratch_off).collect::<Vec<_>>(), [0, 3, 9, 12]);
+        assert_eq!(pending.iter().map(|w| w.at).collect::<Vec<_>>(), [20, 40, 10, 90]);
     }
 
     #[test]

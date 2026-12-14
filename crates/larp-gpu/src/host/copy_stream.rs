@@ -35,22 +35,27 @@ fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
 fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
     let mut ends = [(0usize, 0u64); 8];
     let mut used = 0;
+    let mut recent = None::<usize>;
     for index in 0..n {
         let c = upload(index);
         let Some(end) = c.at.checked_add(c.len) else { return false };
         if c.len == 0 {
             return false;
         }
-        if let Some((_, last)) = ends[..used].iter_mut().find(|(to, _)| *to == c.to) {
-            if c.at < *last {
+        let slot = recent.filter(|&i| ends[i].0 == c.to)
+            .or_else(|| ends[..used].iter().position(|(to, _)| *to == c.to));
+        if let Some(i) = slot {
+            if c.at < ends[i].1 {
                 return false;
             }
-            *last = end;
+            ends[i].1 = end;
+            recent = Some(i);
         } else {
             if used == ends.len() {
                 return false;
             }
             ends[used] = (c.to, end);
+            recent = Some(used);
             used += 1;
         }
     }
@@ -141,6 +146,16 @@ mod tests {
         let mut sent = Vec::new();
         plan.emit(info, |index, at, offset, len| sent.push((index, at, offset, len)));
         assert_eq!(sent, [(0, 0, 0, 8), (2, 8, 8, 4)]);
+    }
+
+    #[test]
+    fn interleaved_recent_destination_still_checks_every_range() {
+        let info = |i: usize| Upload { to: (i / 4) % 3, from: 1, at: i as u64 * 4, offset: 0, len: 4, class: 0 };
+        assert!(interleaved(24, &info));
+        let overlap = |i| { let mut c = info(i); if i == 13 { c.at -= 4; } c };
+        assert!(!interleaved(24, &overlap));
+        let ninth = |i| { let mut c = info(i); c.to = i; c };
+        assert!(!interleaved(9, &ninth));
     }
 
     #[test]

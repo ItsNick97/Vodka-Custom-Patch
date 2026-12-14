@@ -327,7 +327,12 @@ fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
-    let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
     Some((digit(pair[0])? << 4) | digit(pair[1])?)
 }
 
@@ -370,7 +375,7 @@ impl DiskIndex {
                 let Ok(entries) = std::fs::read_dir(path) else {
                     continue;
                 };
-                let keys: Vec<_> = entries
+                let keys: HashSet<_> = entries
                     .flatten()
                     .filter_map(|entry| {
                         let name = entry.file_name();
@@ -387,10 +392,17 @@ impl DiskIndex {
                         Some(key)
                     })
                     .collect();
-                index.0[usize::from(*prefix)]
+                let mut bucket = index.0[usize::from(*prefix)]
                     .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(keys);
+                    .unwrap_or_else(|e| e.into_inner());
+                // Usually there is exactly one directory per prefix. Move
+                // the set rather than rehash every key under the lock.
+                // Merge if a case-sensitive filesystem has both spellings.
+                if bucket.is_empty() {
+                    *bucket = keys;
+                } else {
+                    bucket.extend(keys);
+                }
             }
         };
         std::thread::scope(|scope| {
@@ -1206,6 +1218,17 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_hex_parser_matches_char_conversion() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let expected = char::from(a).to_digit(16).zip(char::from(b).to_digit(16))
+                    .map(|(hi, lo)| ((hi << 4) | lo) as u8);
+                assert_eq!(super::hex_pair(&[a, b]), expected);
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

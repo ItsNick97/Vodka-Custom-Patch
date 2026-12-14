@@ -74,6 +74,12 @@ pub(super) fn bury(finished: u64) {
     }
     let due = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        // If the front is not complete, the same prefix scan below
+        // would take nothing. Preserve the pending flag for later polls.
+        if !pending.front().is_some_and(|batch| batch.tag <= finished) {
+            HAS_PENDING.store(!pending.is_empty(), Release);
+            return;
+        }
         let count = pending
             .iter()
             .take_while(|batch| batch.tag <= finished)

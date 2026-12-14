@@ -403,27 +403,35 @@ struct Small {
 /// The longest run of free slots in a small page's bitmap: its start and
 /// length.
 fn longest_free(used: u16) -> (u32, u32) {
-    let (mut best, mut at, mut run) = ((0, 0), 0, 0);
-    for slot in 0..16 {
-        if used >> slot & 1 == 0 {
-            if run == 0 {
-                at = slot;
-            }
-            run += 1;
-            if run > best.1 {
-                best = (at, run);
-            }
-        } else {
-            run = 0;
+    // Visit contiguous free runs rather than every slot. Widen before
+    // shifting so a fully free 16-slot page is handled without overflow.
+    let mut free = u32::from(!used);
+    let mut best = (0, 0);
+    while free != 0 {
+        let at = free.trailing_zeros();
+        let run = (free >> at).trailing_ones();
+        if run > best.1 {
+            best = (at, run);
         }
+        free &= !(((1u32 << run) - 1) << at);
     }
     best
 }
 
 /// The first run of `n` free slots in a small page's bitmap.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+    if n == 0 { return Some(0); }
+    if n > 16 { return None; }
+    // A set bit is a possible start of a run of `width` free slots.
+    // Intersect shifted copies, doubling the covered width until n.
+    let mut fits = u32::from(!used);
+    let mut width = 1;
+    while width < n && fits != 0 {
+        let step = width.min(n - width);
+        fits &= fits >> step;
+        width += step;
+    }
+    (fits != 0).then(|| fits.trailing_zeros())
 }
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
@@ -1637,6 +1645,24 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_run_search_matches_every_sixteen_slot_bitmap() {
+        for used in 0..=u16::MAX {
+            let mut best = (0, 0);
+            for at in 0..16u32 {
+                let run = (u32::from(!used) >> at).trailing_ones();
+                if run > best.1 { best = (at, run); }
+            }
+            assert_eq!(longest_free(used), best);
+            for n in 0..=16u32 {
+                let mask = (1u32 << n) - 1;
+                let expected = (0..=16-n).find(|&at| u32::from(used) & (mask << at) == 0);
+                assert_eq!(first_fit(used, n), expected, "used={used:#x}, n={n}");
+            }
+            assert_eq!(first_fit(used, 17), None);
+        }
+    }
 
     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{
