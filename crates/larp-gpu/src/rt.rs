@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2112,19 +2112,16 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
+    let mut entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
         .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
         .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
+    // Keep the original snapshot/validation lock order, but reuse its storage.
+    entries.retain(|&(h, t)| crate::descriptor::structure_view_at(h) != Some(t));
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
+        for (h, _) in &entries {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
                 crate::host::retire(old);
             }
@@ -2134,9 +2131,12 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
-    let mut titles: Vec<u64> = Vec::new();
+    let mut titles: smallvec::SmallVec<[u64; 32]> = smallvec::SmallVec::new();
     let mut shown = 0usize;
     if let Some(s) = heap_slots().as_ref() {
+        // Keep first-seen order. A hash index avoids quadratic searches for
+        // larger descriptor sets; small sets need no extra allocation.
+        let mut seen = (s.by_handle.len() > 32).then(HashSet::new);
         for (title, now) in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
@@ -2146,7 +2146,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                     keep_holds(list, holds);
                 }
             }
-            if !titles.contains(title) {
+            if first_title(&titles, &mut seen, *title) {
                 titles.push(*title);
             }
         }
@@ -2174,6 +2174,27 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         });
     }
     true
+}
+
+fn first_title(titles: &[u64], seen: &mut Option<HashSet<u64>>, title: u64) -> bool {
+    match seen {
+        Some(index) => index.insert(title),
+        None => !titles.contains(&title),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn title_index_preserves_first_seen_order() {
+    let values = [9, 0, 9, 5, 0, 3, 5];
+    for indexed in [false, true] {
+        let mut seen = indexed.then(HashSet::new);
+        let mut titles = Vec::new();
+        for title in values {
+            if first_title(&titles, &mut seen, title) { titles.push(title); }
+        }
+        assert_eq!(titles, [9, 0, 5, 3]);
+    }
 }
 
 /// The slots showing a host top level and the empty one, and the [`H`] counts.
@@ -2341,7 +2362,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches: smallvec::SmallVec<[u64; 32]> = (0..count)
+        .map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
     for i in 0..count {
@@ -2845,18 +2867,26 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    // Prebuild reads the descriptors synchronously. Borrow the original
+    // array unless the host needs substituted addresses; never mutate Job.
+    let mut substituted: smallvec::SmallVec<[D3D12_RAYTRACING_GEOMETRY_DESC; 4]> = smallvec::SmallVec::new();
+    let geometries = if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+        job.geometries.as_slice()
+    } else {
+        substituted.extend(job.geometries.iter().cloned());
+        for g in job.transforms.iter().map(|t| t.0) {
+            substituted[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            substituted[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            substituted[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        substituted.as_slice()
+    };
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -3995,6 +4025,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        // Every inter-build conflict in this call needs the same resource
+        // set. Cache the descriptors lazily, not the barrier execution.
+        let mut between: Option<BarrierBatch> = None;
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
@@ -4009,7 +4042,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                let barriers = between.get_or_insert_with(|| build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(barriers.as_slice());
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4497,24 +4531,39 @@ fn resource_uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 
 /// One scoped UAV barrier per distinct resource in `resources` (several
 /// builds may write ranges of one block resource), in first-seen order.
-fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
-    let mut seen: Vec<*mut core::ffi::c_void> = Vec::new();
-    let mut barriers = Vec::new();
+fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> BarrierBatch {
+    let mut seen: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    let mut index: Option<HashSet<usize>> = None;
+    let mut barriers = BarrierBatch::new();
     for resource in resources {
-        let ptr = resource.as_raw();
-        if !seen.contains(&ptr) {
-            seen.push(ptr);
-            barriers.push(resource_uav_barrier(resource));
+        let ptr = resource.as_raw() as usize;
+        // Small batches stay inline. Promote only when a ninth unique
+        // resource is seen; keep the original first-seen barrier order.
+        if let Some(index) = &mut index {
+            if !index.insert(ptr) { continue; }
+        } else {
+            if seen.contains(&ptr) { continue; }
+            if seen.len() == 8 {
+                let mut promoted: HashSet<usize> = seen.iter().copied().collect();
+                promoted.insert(ptr);
+                index = Some(promoted);
+            } else {
+                seen.push(ptr);
+            }
         }
+        barriers.push(resource_uav_barrier(resource));
     }
     barriers
 }
 
+type BarrierBatch = smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]>;
+
 /// [`scoped_uav_barriers`], or the single global UAV barrier when no
 /// specific resource is known.
-fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
-    let barriers = scoped_uav_barriers(resources);
-    if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> BarrierBatch {
+    let mut barriers = scoped_uav_barriers(resources);
+    if barriers.is_empty() { barriers.push(uav_barrier()); }
+    barriers
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
@@ -4525,9 +4574,9 @@ fn build_barriers(
     resources: &[ID3D12Resource],
     scratch: Option<&ID3D12Resource>,
     title_scratch: bool,
-) -> Vec<D3D12_RESOURCE_BARRIER> {
+) -> BarrierBatch {
     if title_scratch {
-        return vec![uav_barrier()];
+        return smallvec::smallvec![uav_barrier()];
     }
     uav_barriers_or_global(resources.iter().chain(scratch))
 }

@@ -2235,11 +2235,18 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let figures = crate::cardmem::figures();
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    let enabled = *EARLY.get_or_init(|| std::env::var("VODKA_EARLY_COMPACT").as_deref() == Ok("1"));
+    let early = figures.is_some_and(|f| early_compaction(f.system, f.used, f.target(),
+        crate::frame::current(), enabled));
+    let pressure = figures.map(|f| (f.used, f.target()));
+    let Some(card_over) = compaction_pressure(pressure, always).or_else(|| early.then_some(false)) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    // The opt-in near-budget check relaxes only the free-space ratio.
+    // The existing three-block minimum and relocation safety checks remain.
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over || early) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
@@ -2253,6 +2260,27 @@ fn check_compaction() {
     {
         compact(m, &sparse);
     }
+}
+
+/// Extra compaction opportunity on small cards, at most every eighth frame.
+/// Existing pressure handling remains unchanged when already over target.
+fn early_compaction(system: u64, used: u64, target: u64, frame: u64, enabled: bool) -> bool {
+    enabled && system != 0 && system < (10 << 30) && target != 0
+        && used <= target && target - used <= (512 << 20) && frame % 8 == 0
+}
+
+#[cfg(test)]
+#[test]
+fn early_compaction_is_opt_in_bounded_and_small_card_only() {
+    let budget = 7 << 30;
+    let target = budget - (256 << 20);
+    assert!(!early_compaction(budget, target, target, 8, false));
+    assert!(early_compaction(budget, target - (512 << 20), target, 8, true));
+    assert!(!early_compaction(budget, target - (512 << 20) - 1, target, 8, true));
+    assert!(!early_compaction(budget, target + 1, target, 8, true));
+    assert!(!early_compaction(budget, target, target, 9, true));
+    assert!(!early_compaction(10 << 30, target, target, 8, true));
+    assert!(!early_compaction(0, 0, 0, 8, true));
 }
 
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {

@@ -565,16 +565,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 }
 
 /// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    out
+pub(crate) fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    crate::range_merge::joined(ranges)
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -1610,6 +1602,11 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
 /// `copies` (from, to, bytes) grouped into pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_groups(copies: Vec<(usize, usize, usize)>) -> Vec<Vec<(usize, usize, usize)>> {
+    // A single short, nonempty copy already is a complete job. Reuse
+    // its allocation instead of constructing another inner vector.
+    if copies.len() == 1 && (1..=WIDE_JOB).contains(&copies[0].2) {
+        return vec![copies];
+    }
     let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1630,6 +1627,19 @@ fn copy_groups(copies: Vec<(usize, usize, usize)>) -> Vec<Vec<(usize, usize, usi
         groups.push(group);
     }
     groups
+}
+
+#[cfg(test)]
+#[test]
+fn single_snapshot_group_reuses_storage() {
+    let copies = vec![(10, 20, WIDE_JOB)];
+    let ptr = copies.as_ptr();
+    let groups = copy_groups(copies);
+    assert_eq!(groups, vec![vec![(10, 20, WIDE_JOB)]]);
+    assert_eq!(groups[0].as_ptr(), ptr);
+    assert!(copy_groups(vec![(10, 20, 0)]).is_empty());
+    assert_eq!(copy_groups(vec![(10, 20, WIDE_JOB + 1)]),
+        vec![vec![(10, 20, WIDE_JOB)], vec![(10 + WIDE_JOB, 20 + WIDE_JOB, 1)]]);
 }
 
 /// For each of `work` (a copy not in the card's memory

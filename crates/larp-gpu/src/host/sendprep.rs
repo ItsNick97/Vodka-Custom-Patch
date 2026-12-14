@@ -370,7 +370,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
         add(SMALL, 1);
         return vec![0, n];
     }
-    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
+    // Normal submissions use two or three groups; the target weights fit
+    // inline, while larger test inputs still spill without changing policy.
+    let targets: smallvec::SmallVec<[u64; 2]> = (1..groups).map(|k| total >> (groups - k)).collect();
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;

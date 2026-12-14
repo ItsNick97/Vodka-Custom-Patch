@@ -8130,10 +8130,16 @@ impl Host {
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+            let mut first = None;
+            for (index, (n, lease, _)) in pool.iter_mut().enumerate() {
+                if *n <= finished {
+                    *lease = None;
+                    if first.is_none() { first = Some(index); }
+                }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            // Release every completed allocator lease before taking the first
+            // reusable list, just as before, without a second pool scan.
+            first.map(|i| pool.swap_remove(i).2)
         };
         let list = match kept {
             Some(list) => list,

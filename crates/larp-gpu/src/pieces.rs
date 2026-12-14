@@ -323,11 +323,19 @@ impl State {
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
-    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
-        let mut found = Vec::new();
+    fn meeting(&self, a: usize, b: usize) -> smallvec::SmallVec<[u64; 8]> {
+        let mut found = smallvec::SmallVec::new();
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            // A live piece is indexed in every bucket it spans. Collect it
+            // only in the first bucket of the intersection. Keep sorting
+            // and deduplication for the original address order and tolerance
+            // of repeated entries in a bucket.
+            found.extend(there.iter().copied().filter(|address| {
+                self.pieces.get(address).is_some_and(|p| {
+                    p.meets(a, b) && p.system.max(a) / REACH == part
+                })
+            }));
         }
         found.sort_unstable();
         found.dedup();
@@ -336,7 +344,9 @@ impl State {
 
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
-        let finished = crate::host::submissions().1;
+        // No need to read host progress until there is a retirement to check.
+        if self.resting.is_empty() { return; }
+        let finished = crate::host::finished();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -849,7 +859,7 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found: smallvec::SmallVec<[(u64, u64, usize, usize, u64); 4]> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
