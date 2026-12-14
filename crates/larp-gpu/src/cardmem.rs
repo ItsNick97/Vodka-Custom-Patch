@@ -347,12 +347,16 @@ impl Pressure {
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.step_with_cap(s, CARD_OVER_MOST)
+    }
+
+    fn step_with_cap(&mut self, s: Sample, card_cap: u32) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
         // it would leave them blurred for good. Refusals raise to the top.
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let card_pressed = s.card_over && self.level < card_cap;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
@@ -368,7 +372,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if s.pool_milli >= 900 || (s.card_over && self.level <= card_cap) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
@@ -408,12 +412,18 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
+    let card_cap = card.map_or(CARD_OVER_MOST, |f| {
+        oversubscription_cap(f.system, f.used, vram_guard_enabled())
+    });
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    let sample = Sample { refused, pool_milli, card_over };
+    let changed = if card_cap == CARD_OVER_MOST { p.step(sample) } else { p.step_with_cap(sample, card_cap) };
+    if let Some(level) = changed {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -421,6 +431,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             card_over,
+            card_cap,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -488,6 +499,30 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+}
+
+/// Severe oversubscription on small cards: allow the existing title-managed
+/// texture thinning policy to reach higher levels. This does not evict live
+/// resources or change D3D12 lifetime/fence semantics.
+fn oversubscription_cap(budget: u64, used: u64, enabled: bool) -> u32 {
+    if !enabled || budget == 0 || budget >= SHARE_UNDER {
+        return CARD_OVER_MOST;
+    }
+    match used.saturating_sub(budget) {
+        n if n >= 1 << 30 => MOST_PRESSURE,
+        n if n >= 512 << 20 => 3,
+        _ => CARD_OVER_MOST,
+    }
+}
+
+fn vram_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_VRAM_GUARD").as_deref() != Ok("0"))
+}
+
+/// Stop retaining unused texture copies under severe oversubscription only.
+pub(crate) fn severe_pressure(f: Figures) -> bool {
+    oversubscription_cap(f.system, f.used, vram_guard_enabled()) > CARD_OVER_MOST
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -828,6 +863,32 @@ mod tests {
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn severe_vram_pressure_is_bounded_and_small_card_only() {
+        let budget = 7 * GIB;
+        assert_eq!(oversubscription_cap(budget, budget, true), 2);
+        assert_eq!(oversubscription_cap(budget, budget + (512 << 20) - 1, true), 2);
+        assert_eq!(oversubscription_cap(budget, budget + (512 << 20), true), 3);
+        assert_eq!(oversubscription_cap(budget, budget + GIB, true), 4);
+        assert_eq!(oversubscription_cap(budget, u64::MAX, false), 2);
+        assert_eq!(oversubscription_cap(0, u64::MAX, true), 2);
+        assert_eq!(oversubscription_cap(10 * GIB, u64::MAX, true), 2);
+    }
+
+    #[test]
+    fn severe_pressure_uses_existing_levels_and_recovers_with_hysteresis() {
+        let mut p = Pressure::default();
+        let over = Sample { card_over: true, ..CALM };
+        for _ in 0..RAISE_FRAMES * MOST_PRESSURE { p.step_with_cap(over, 4); }
+        assert_eq!(p.level, 4);
+        for _ in 0..LOWER_FRAMES * 3 { p.step_with_cap(over, 4); }
+        assert_eq!(p.level, 4);
+        for _ in 0..LOWER_FRAMES * 3 { p.step(over); }
+        assert_eq!(p.level, CARD_OVER_MOST);
+        for _ in 0..LOWER_FRAMES * 3 { p.step(CALM); }
+        assert_eq!(p.level, 0);
     }
 
     #[test]

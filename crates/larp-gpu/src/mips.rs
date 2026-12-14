@@ -2036,7 +2036,9 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        // Only unused, already-retained textures are discarded here; active
+        // textures and normal GPU retirement remain governed by the store.
+        self.limit = if crate::cardmem::severe_pressure(f) { 0 } else { kept_limit(f.target(), kept_cap()) };
         self.trim_to_limit(frame);
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {

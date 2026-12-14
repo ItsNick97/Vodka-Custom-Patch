@@ -435,10 +435,10 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    D3D12MA::Statistics own = {};
-    heaps->allocator->GetLocalMemoryStatistics(&own);
-    *all = own.BlockBytes;
-    *taken = own.AllocationBytes;
+    D3D12MA::Budget own = {};
+    heaps->allocator->GetBudget(&own, nullptr);
+    *all = own.Stats.BlockBytes;
+    *taken = own.Stats.AllocationBytes;
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
@@ -490,17 +490,11 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 }
             }
         }
-        // Only the first cap entries are consumed. Preserve the original
-        // ordering of that prefix without sorting the unused tail.
-        const size_t selected = static_cast<size_t>((std::min)(cap, static_cast<UINT64>(found.size())));
-        if (selected == found.size()) {
-            std::sort(found.begin(), found.end());
-        } else if (selected != 0) {
-            std::partial_sort(found.begin(), found.begin() + selected, found.end());
-        }
+        std::sort(found.begin(), found.end());
         // Written only once the list is whole: a failure above leaves the empty answer.
-        for (size_t i = 0; i < selected; ++i) {
-            sparse[(*count)++] = reinterpret_cast<UINT64>(found[i].second);
+        for (const auto& [taken, heap] : found) {
+            if (*count == cap) break;
+            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
         }
         *free = elsewhere;
         return S_OK;
