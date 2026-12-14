@@ -573,7 +573,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_profile(f, look.placed, upscaler_on(), playable_profile()) {
         return false;
     }
     look.placed += bytes;
@@ -582,6 +582,30 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+}
+
+/// Opt-in frame-pacing profile. Does not alter the title's graphics settings.
+pub(crate) fn playable_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_PLAYABLE_PROFILE").as_deref() == Ok("1"))
+}
+
+/// Leave up to another 512 MiB for the world and driver on small cards.
+/// Applies only to new optional card placements; existing copies stay live.
+fn placement_room_profile(f: Figures, placed: u64, upscaler: bool, enabled: bool) -> u64 {
+    let room = placement_room_since(f, placed, upscaler);
+    if enabled && f.system != 0 && f.system < SHARE_UNDER {
+        room.saturating_sub((512u64 << 20).min(f.budget / 10))
+    } else {
+        room
+    }
+}
+
+/// Do not retain optional preloaded graphics PSOs close to a small card's
+/// target. The normal pipeline path still keeps requested and compute PSOs.
+pub(crate) fn optional_pipeline_room(f: Figures) -> bool {
+    f.system == 0 || f.system >= SHARE_UNDER
+        || f.target().saturating_sub(f.used) > 256 << 20
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -611,7 +635,7 @@ fn upscaler_on() -> bool {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_profile(f, look.placed, upscaler_on(), playable_profile()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -740,6 +764,23 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn playable_profile_reserves_room_without_changing_stock_policy() {
+        let f = Figures { budget: 7 * GIB, system: 7 * GIB, used: 4 * GIB };
+        for upscaler in [false, true] {
+            let normal = placement_room_since(f, 0, upscaler);
+            assert_eq!(placement_room_profile(f, 0, upscaler, false), normal);
+            assert_eq!(placement_room_profile(f, 0, upscaler, true), normal - (512 << 20));
+            assert_eq!(placement_room_profile(f, u64::MAX, upscaler, true), 0);
+        }
+        let large = Figures { system: 12 * GIB, budget: 12 * GIB, ..f };
+        assert_eq!(placement_room_profile(large, 0, false, true), placement_room_since(large, 0, false));
+        assert!(optional_pipeline_room(f));
+        assert!(!optional_pipeline_room(Figures { used: f.target() - (256 << 20), ..f }));
+        assert!(!optional_pipeline_room(Figures { used: 9 * GIB, ..f }));
+        assert!(optional_pipeline_room(Figures { used: 13 * GIB, ..large }));
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {

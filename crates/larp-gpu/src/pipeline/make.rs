@@ -380,8 +380,19 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
-        (tier != TIER_NONE && preload_allowed_for(tier))
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+        let keep = (tier != TIER_NONE && preload_allowed_for(tier))
+            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()));
+        if keep && crate::cardmem::playable_profile()
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && crate::cardmem::figures().is_some_and(|f| !crate::cardmem::optional_pipeline_room(f))
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("playable profile: optional pipeline retention reduced near VRAM target"));
+            // Still warm the disk blob. Pending::make's existing final ask
+            // check under QUEUE retains a PSO requested during compilation.
+            return false;
+        }
+        keep
     }
 
     /// What identifies it across runs ([`key_of`]).
