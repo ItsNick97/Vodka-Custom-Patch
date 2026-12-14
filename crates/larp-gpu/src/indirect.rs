@@ -90,6 +90,13 @@ static const uint GROUPS = 1u << 20;
 // round for each record, and in memory the CPU maps (where the
 // budget was) every atomic crosses the bus on a card of its own.
 groupshared uint costs[64];
+groupshared uint requests[64];
+groupshared uint3 subtotals[8];
+// Saturate at BUDGET+1, retaining the distinction between exact fit
+// and overflow. The two capped operands cannot overflow uint.
+uint capped_cost_add(uint a, uint b) {
+    return min(BUDGET + 1u, a + min(b, BUDGET + 1u));
+}
 groupshared uint fits[64];
 groupshared uint group_all_fit;
 groupshared uint largest_asked;
@@ -152,8 +159,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
+    // The count buffer is read-only during this dispatch. Whole groups
+    // beyond it do no work, charge no budget and write no output. Return
+    // uniformly before any group barrier; partial groups still participate.
+    uint first = id.x - gi;
+    if (first >= eff_count) return;
     bool active = id.x < eff_count;
     uint stride_words = stride / 4u;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
@@ -182,7 +192,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             want = uint2(0, 0);
         }
         uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        // count is strictly below 2^23 here; up to eight instances always
+        // fit the 2^26 cap, including the zero-count case.
+        uint instances = want.y;
+        if (instances > 8u) {
+            instances = min(instances, (1u << 26) / max(count, 1u));
+        }
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
@@ -204,7 +219,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        // One-dimensional and single-slice dispatches need no division.
+        // Preserve the zero-z behavior and the original overflow guard.
+        uint xy = g.x * g.y;
+        if (g.z == 1u) {
+            if (xy > GROUPS) g = uint3(0, 0, 0);
+        } else if (g.z != 0u && xy > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -226,31 +246,44 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         groups = g;
     }
     costs[gi] = cost;
+    requests[gi] = asked;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2 && asked != 0) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // Pre-sum the group's cost once; when the whole group fits, retry CAS in O(1) (#1477).
-        uint total_cost = 0;
-        for (uint j = 0; j < n; j++) {
-            uint c = costs[j];
-            if (c > BUDGET - total_cost) {
-                total_cost = BUDGET + 1u;
-                break;
+    uint n = min(64u, eff_count - first);
+    // For full/large groups, eight lanes each reduce eight records.
+    // Small groups retain the serial path and avoid an extra barrier.
+    // The same reduction gathers mesh diagnostics without contended atomics.
+    if (n >= 32u) {
+        if (gi < 8u) {
+            uint3 subtotal = uint3(0u, 0u, 0u);
+            uint end = min(n, gi * 8u + 8u);
+            for (uint j = gi * 8u; j < end; ++j) {
+                subtotal.x = capped_cost_add(subtotal.x, costs[j]);
+                subtotal.y += min(requests[j], 1u << 24);
+                subtotal.z = max(subtotal.z, requests[j]);
             }
-            total_cost += c;
+            subtotals[gi] = subtotal;
         }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0 && n > 0) {
+        uint3 subtotal = uint3(0u, 0u, 0u);
+        if (n >= 32u) {
+            [unroll] for (uint j = 0u; j < 8u; ++j) {
+                uint3 part = subtotals[j];
+                subtotal.x = capped_cost_add(subtotal.x, part.x);
+                subtotal.y += part.y;
+                subtotal.z = max(subtotal.z, part.z);
+            }
+        } else {
+            for (uint j = 0u; j < n; ++j) {
+                subtotal.x = capped_cost_add(subtotal.x, costs[j]);
+                subtotal.y += min(requests[j], 1u << 24);
+                subtotal.z = max(subtotal.z, requests[j]);
+            }
+        }
+        uint total_cost = subtotal.x;
+        all_asked = subtotal.y;
+        largest_asked = subtotal.z;
         if (total_cost == 0) {
             group_all_fit = 1u;
         } else {
@@ -264,13 +297,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     all_fit = true;
                 } else {
                     all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
+                    // The pre-sum exceeded the remaining budget. The old
+                    // nonnegative saturating sum necessarily ended at BUDGET.
+                    // Keep the later per-record fit scan and CAS ordering.
+                    next = BUDGET;
                 }
                 if (next == before) break;
                 uint prev;
@@ -295,7 +325,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+    bool over = false;
+    if (active && group_all_fit == 0u) over = fits[gi] == 0u;
     if (active) {
         // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
         bool changed;
